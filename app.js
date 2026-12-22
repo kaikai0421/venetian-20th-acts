@@ -213,13 +213,41 @@
   document.getElementById("lbClose").addEventListener("click", closeLightbox);
   lbVp.addEventListener("click", (e) => { if (e.target === lbVp) closeLightbox(); });
 
-  // === SUBTLE SCROLL READING PROGRESS TRACKER ===
+  // === SUBTLE SCROLL READING PROGRESS TRACKER & SAFE HORIZONTAL NAV SYNC ===
+  const siteHeader = document.querySelector(".site-header");
+  const navStrip = document.getElementById("chapterNav");
   const progressFill = document.getElementById("progressFill");
   const readPos = document.getElementById("readPos");
   const totalCount = allPlates.length;
   const navChips = Array.from(document.querySelectorAll(".nav-chip"));
   const cardEls = Array.from(document.querySelectorAll(".plate-card"));
+  const divEls = Array.from(document.querySelectorAll(".chapter-div"));
 
+  function centerChipHorizontally(chip) {
+    if (!navStrip || !chip) return;
+    // Scroll ONLY the horizontal navStrip itself — NEVER call scrollIntoView() which resets window.scrollY on iOS/WeChat!
+    const targetLeft = chip.offsetLeft - (navStrip.clientWidth - chip.offsetWidth) / 2;
+    navStrip.scrollTo({ left: Math.max(0, targetLeft), behavior: "smooth" });
+  }
+
+  // Click any Act I–VIII chip -> exact smooth jump right below the fixed header
+  navChips.forEach(chip => {
+    chip.addEventListener("click", (e) => {
+      e.preventDefault();
+      const targetId = chip.getAttribute("href").slice(1);
+      const targetEl = document.getElementById(targetId);
+      if (!targetEl) return;
+      // If currently filtered so some sections are hidden, switch back to All when user explicitly clicks an Act tab
+      if (currentFilter !== "all") applyFilter("all");
+      const headerH = siteHeader ? siteHeader.getBoundingClientRect().height : 96;
+      const top = window.scrollY + targetEl.getBoundingClientRect().top - headerH - 4;
+      window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      navChips.forEach(c => c.classList.toggle("active", c === chip));
+      centerChipHorizontally(chip);
+    });
+  });
+
+  let lastActivePart = "01";
   let rafPending = false;
   function updateScrollProgress() {
     rafPending = false;
@@ -227,28 +255,37 @@
     const pct = docH > 0 ? Math.min(100, Math.max(0, (window.scrollY / docH) * 100)) : 0;
     progressFill.style.width = pct.toFixed(1) + "%";
 
-    // Find current plate near top-third of viewport
-    const anchorY = window.innerHeight * 0.35;
-    let curNum = 1, curPart = "01";
+    const headerH = siteHeader ? siteHeader.getBoundingClientRect().height : 96;
+    const anchorY = headerH + 60;
+
+    // Determine active Act from visible chapter dividers first, then cards
+    let curPart = "01";
+    for (let i = 0; i < divEls.length; i++) {
+      if (divEls[i].getBoundingClientRect().top <= anchorY) {
+        curPart = divEls[i].dataset.part || curPart;
+      } else {
+        break;
+      }
+    }
+    let curNum = 1;
     for (let i = 0; i < cardEls.length; i++) {
       const el = cardEls[i];
       if (el.classList.contains("hidden-by-filter")) continue;
-      const r = el.getBoundingClientRect();
-      if (r.top <= anchorY) {
+      if (el.getBoundingClientRect().top <= window.innerHeight * 0.4) {
         curNum = Number(el.dataset.num) || curNum;
-        curPart = el.dataset.part || curPart;
       } else {
         break;
       }
     }
     readPos.textContent = String(curNum).padStart(2, "0") + " / " + totalCount;
-    navChips.forEach(c => {
-      const on = c.dataset.part === curPart;
-      if (on && !c.classList.contains("active")) {
-        c.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-      }
-      c.classList.toggle("active", on);
-    });
+    if (curPart !== lastActivePart) {
+      lastActivePart = curPart;
+      navChips.forEach(c => {
+        const on = c.dataset.part === curPart;
+        c.classList.toggle("active", on);
+        if (on) centerChipHorizontally(c);
+      });
+    }
   }
   window.addEventListener("scroll", () => {
     if (!rafPending) {
