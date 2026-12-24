@@ -508,7 +508,7 @@
         let ly = 626;
         if (markedPlates.length === 0) {
           ctx.fillStyle = "#7D838E"; ctx.font = "400 19px PingFang SC, sans-serif";
-          ctx.fillText("本次审阅未单独标注勾叉或文字备注，以下附全册 89 张完整图鉴。", 50, ly);
+          ctx.fillText("本次审阅未单独标注勾叉或文字备注，以下附全册 105 张完整图鉴。", 50, ly);
         } else {
           const maxList = Math.min(markedPlates.length, 20);
           for (let i = 0; i < maxList; i++) {
@@ -543,7 +543,7 @@
       for (let p = 0; p < totalDetailPages; p++) {
         const pct = Math.round(5 + ((p + 1) / totalDetailPages) * 88);
         barEl.style.width = pct + "%";
-        msgEl.textContent = "Rendering " + (p + 1) + " / " + totalDetailPages + " ... 正在渲染全部 89 张资产（" + pct + "%）";
+        msgEl.textContent = "Rendering " + (p + 1) + " / " + totalDetailPages + " ... 正在渲染全部 105 张资产（" + pct + "%）";
 
         const chunk = allPlates.slice(p * perPage, (p + 1) * perPage);
         const cv = document.createElement("canvas");
@@ -578,7 +578,7 @@
           ctx.fillStyle = "#6B717B"; ctx.font = "400 18px PingFang SC, sans-serif";
           ctx.fillText(pl.capCn, 74, topY + 94);
 
-          const badgeTxt = pl.referenceOnly ? "IDENTITY · 五官基准" : (st.status === "approved" ? "✓ APPROVED · 认可" : (st.status === "rejected" ? "✗ REVISE · 调整" : "PENDING · 未标"));
+          const badgeTxt = pl.referenceOnly ? "CAST CARD · 人物参考" : (st.status === "approved" ? "✓ APPROVED · 认可" : (st.status === "rejected" ? "✗ REVISE · 调整" : "PENDING · 未标"));
           const badgeBg  = pl.referenceOnly ? "#1E8C8D" : (st.status === "approved" ? "#16794F" : (st.status === "rejected" ? "#B9382C" : "#9A9EA6"));
           ctx.fillStyle = badgeBg; ctx.fillRect(CW - 50 - 216, topY + 20, 194, 42);
           ctx.fillStyle = "#FFFFFF"; ctx.font = "700 18px PingFang SC, Helvetica Neue, sans-serif";
