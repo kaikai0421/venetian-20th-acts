@@ -341,54 +341,78 @@
   });
   updateCounts();
 
-  // === ZERO-CDN NATIVE BINARY PDF 1.4 WRITER (Always Exports Complete All-Plates Deck!) ===
-  function buildPdfFromJpegPages(jpegList, pwPt, phPt) {
-    const enc = new TextEncoder();
-    const chunks = [];
-    let offset = 0;
-    const offsets = [0];
-    function pushStr(s) { const b = enc.encode(s); chunks.push(b); offset += b.length; }
-    function pushBytes(b) { chunks.push(b); offset += b.length; }
-    function beginObj(num) { offsets[num] = offset; pushStr(num + " 0 obj\n"); }
+  // === PLAN B: ULTRA-FAST ZERO-CDN PDF 1.4 ENGINE (DIRECT JPEG PASSTHROUGH + VECTOR CARDS + TINY TEXT STRIPS) ===
+  // 1) In-memory JPEG byte cache + idle background warm-up while client browses
+  const jpegByteCache = new Map();
 
-    pushStr("%PDF-1.4\n");
-    chunks.push(new Uint8Array([37, 255, 255, 255, 255, 10]));
-    offset += 6;
-
-    const n = jpegList.length;
-    beginObj(1);
-    pushStr("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-    const kids = [];
-    for (let i = 0; i < n; i++) kids.push((5 + i * 3) + " 0 R");
-    beginObj(2);
-    pushStr("<< /Type /Pages /Kids [ " + kids.join(" ") + " ] /Count " + n + " >>\nendobj\n");
-
-    for (let i = 0; i < n; i++) {
-      const jpg = jpegList[i];
-      const imgId = 3 + i * 3, contId = 4 + i * 3, pageId = 5 + i * 3;
-      beginObj(imgId);
-      pushStr("<< /Type /XObject /Subtype /Image /Width " + jpg.w + " /Height " + jpg.h + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + jpg.bytes.length + " >>\nstream\n");
-      pushBytes(jpg.bytes);
-      pushStr("\nendstream\nendobj\n");
-
-      const drawCmd = "q\n" + pwPt + " 0 0 " + phPt + " 0 0 cm\n/Im0 Do\nQ\n";
-      beginObj(contId);
-      pushStr("<< /Length " + drawCmd.length + " >>\nstream\n" + drawCmd + "endstream\nendobj\n");
-
-      beginObj(pageId);
-      pushStr("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + pwPt + " " + phPt + "] /Resources << /XObject << /Im0 " + imgId + " 0 R >> >> /Contents " + contId + " 0 R >>\nendobj\n");
+  function parseJpegDims(bytes) {
+    // Fast SOF0/SOF1/SOF2 header scanner (returns {w, h} in microseconds without Image decode!)
+    let i = 2;
+    const len = bytes.length;
+    while (i + 9 < len) {
+      if (bytes[i] !== 0xFF) { i++; continue; }
+      while (i < len && bytes[i] === 0xFF) i++;
+      if (i >= len) break;
+      const marker = bytes[i++];
+      if (marker === 0xD9 || marker === 0xDA) break;
+      if (marker === 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+      if (i + 1 >= len) break;
+      const segLen = (bytes[i] << 8) | bytes[i + 1];
+      if (marker === 0xC0 || marker === 0xC1 || marker === 0xC2 || marker === 0xC3) {
+        const h = (bytes[i + 3] << 8) | bytes[i + 4];
+        const w = (bytes[i + 5] << 8) | bytes[i + 6];
+        return { w, h };
+      }
+      i += segLen;
     }
-
-    const xrefPos = offset;
-    const totalObjs = 2 + n * 3;
-    pushStr("xref\n0 " + (totalObjs + 1) + "\n0000000000 65535 f \n");
-    for (let id = 1; id <= totalObjs; id++) {
-      pushStr(String(offsets[id]).padStart(10, "0") + " 00000 n \n");
-    }
-    pushStr("trailer\n<< /Size " + (totalObjs + 1) + " /Root 1 0 R >>\nstartxref\n" + xrefPos + "\n%%EOF");
-    return new Blob(chunks, { type: "application/pdf" });
+    return { w: 1100, h: 619 };
   }
+
+  async function fetchJpegPassthrough(url) {
+    if (jpegByteCache.has(url)) return jpegByteCache.get(url);
+    try {
+      const resp = await fetch(url, { cache: "force-cache" });
+      if (!resp.ok) return null;
+      const buf = await resp.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (bytes.length < 16 || bytes[0] !== 0xFF || bytes[1] !== 0xD8) return null;
+      const dims = parseJpegDims(bytes);
+      const entry = { bytes, w: dims.w, h: dims.h };
+      jpegByteCache.set(url, entry);
+      return entry;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function prefetchAllJpegs(urls, concurrency, onProgress) {
+    let idx = 0, done = 0;
+    const total = urls.length;
+    async function worker() {
+      while (idx < total) {
+        const u = urls[idx++];
+        await fetchJpegPassthrough(u);
+        done++;
+        if (onProgress) onProgress(done, total);
+      }
+    }
+    const workers = [];
+    for (let k = 0; k < Math.min(concurrency, total); k++) workers.push(worker());
+    await Promise.all(workers);
+  }
+
+  // Gentle background warm-up (starts 4s after page load, 2 low-priority workers so scrolling stays 100% silky!)
+  setTimeout(() => {
+    const urls = allPlates.map(p => p.img);
+    let bi = 0;
+    async function bgTick() {
+      if (exporting || bi >= urls.length) return;
+      const u = urls[bi++];
+      if (!jpegByteCache.has(u)) await fetchJpegPassthrough(u);
+      setTimeout(bgTick, 220);
+    }
+    bgTick();
+  }, 4000);
 
   function loadImage(src) {
     return new Promise((resolve) => {
@@ -422,15 +446,113 @@
   }
 
   async function canvasToJpegBytes(canvas, quality) {
-    const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", quality || 0.84));
+    const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", quality || 0.86));
     const buf = await blob.arrayBuffer();
     return { bytes: new Uint8Array(buf), w: canvas.width, h: canvas.height };
+  }
+
+  function hexToPdfRgb(hex) {
+    const h = String(hex || "#EAE7E0").replace("#", "");
+    const r = parseInt(h.slice(0, 2), 16) / 255;
+    const g = parseInt(h.slice(2, 4), 16) / 255;
+    const b = parseInt(h.slice(4, 6), 16) / 255;
+    return r.toFixed(3) + " " + g.toFixed(3) + " " + b.toFixed(3);
+  }
+
+  // Multi-XObject PDF 1.4 Writer: supports reusable header XObject + direct JPEG photo XObjects + crisp vector cards!
+  function buildCompositePdf(pageSpecs, sharedImgs, pwPt, phPt) {
+    const enc = new TextEncoder();
+    const chunks = [];
+    let offset = 0;
+    const offsets = [0];
+    let nextObjId = 1;
+
+    function allocId() { return nextObjId++; }
+    function pushStr(s) { const b = enc.encode(s); chunks.push(b); offset += b.length; }
+    function pushBytes(b) { chunks.push(b); offset += b.length; }
+    function beginObj(num) { offsets[num] = offset; pushStr(num + " 0 obj\n"); }
+
+    pushStr("%PDF-1.4\n");
+    chunks.push(new Uint8Array([37, 255, 255, 255, 255, 10]));
+    offset += 6;
+
+    const catalogId = allocId(); // 1
+    const pagesId = allocId();   // 2
+
+    // Pre-allocate shared XObject IDs (e.g. reusable detail page header)
+    const sharedIds = {};
+    for (const key of Object.keys(sharedImgs)) {
+      sharedIds[key] = allocId();
+    }
+
+    // Pre-allocate page IDs & per-page resource/content IDs
+    const pageObjIds = [];
+    const pagePlan = [];
+    for (const spec of pageSpecs) {
+      const localImgIds = {};
+      for (const k of Object.keys(spec.images)) {
+        localImgIds[k] = allocId();
+      }
+      const contId = allocId();
+      const pageId = allocId();
+      pageObjIds.push(pageId);
+      pagePlan.push({ spec, localImgIds, contId, pageId });
+    }
+
+    beginObj(catalogId);
+    pushStr("<< /Type /Catalog /Pages " + pagesId + " 0 R >>\nendobj\n");
+
+    beginObj(pagesId);
+    pushStr("<< /Type /Pages /Kids [ " + pageObjIds.map(id => id + " 0 R").join(" ") + " ] /Count " + pageObjIds.length + " >>\nendobj\n");
+
+    function writeJpegObj(objId, jpg) {
+      beginObj(objId);
+      pushStr("<< /Type /XObject /Subtype /Image /Width " + jpg.w + " /Height " + jpg.h + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + jpg.bytes.length + " >>\nstream\n");
+      pushBytes(jpg.bytes);
+      pushStr("\nendstream\nendobj\n");
+    }
+
+    for (const key of Object.keys(sharedImgs)) {
+      writeJpegObj(sharedIds[key], sharedImgs[key]);
+    }
+
+    for (const item of pagePlan) {
+      const { spec, localImgIds, contId, pageId } = item;
+      const xobjEntries = [];
+      for (const k of Object.keys(spec.sharedKeys || {})) {
+        const refName = spec.sharedKeys[k];
+        xobjEntries.push("/" + k + " " + sharedIds[refName] + " 0 R");
+      }
+      for (const k of Object.keys(spec.images)) {
+        writeJpegObj(localImgIds[k], spec.images[k]);
+        xobjEntries.push("/" + k + " " + localImgIds[k] + " 0 R");
+      }
+
+      const cmdBytes = enc.encode(spec.commands);
+      beginObj(contId);
+      pushStr("<< /Length " + cmdBytes.length + " >>\nstream\n");
+      pushBytes(cmdBytes);
+      pushStr("\nendstream\nendobj\n");
+
+      beginObj(pageId);
+      pushStr("<< /Type /Page /Parent " + pagesId + " 0 R /MediaBox [0 0 " + pwPt + " " + phPt + "] /Resources << /XObject << " + xobjEntries.join(" ") + " >> >> /Contents " + contId + " 0 R >>\nendobj\n");
+    }
+
+    const xrefPos = offset;
+    const totalObjs = nextObjId - 1;
+    pushStr("xref\n0 " + (totalObjs + 1) + "\n0000000000 65535 f \n");
+    for (let id = 1; id <= totalObjs; id++) {
+      pushStr(String(offsets[id]).padStart(10, "0") + " 00000 n \n");
+    }
+    pushStr("trailer\n<< /Size " + (totalObjs + 1) + " /Root " + catalogId + " 0 R >>\nstartxref\n" + xrefPos + "\n%%EOF");
+    return new Blob(chunks, { type: "application/pdf" });
   }
 
   let exporting = false;
   async function exportAllPdfDirect() {
     if (exporting) return;
     exporting = true;
+    const t0 = performance.now();
 
     const overlay = document.getElementById("expOverlay");
     const msgEl = document.getElementById("expMsg");
@@ -441,18 +563,27 @@
     overlay.classList.add("open");
     wxEl.style.display = "none";
     doneBtn.style.display = "none";
-    barEl.style.width = "3%";
-    msgEl.textContent = "Preparing cover & summary... 正在生成封面与汇总页...";
+    barEl.style.width = "4%";
+    msgEl.textContent = "Fetching plates in parallel... 正在极速并行读取 " + allPlates.length + " 张原图...";
 
     try {
-      const CW = 1120, CH = 1584; // Crisp A4 portrait @ 135dpi -> ~9-12MB fast mobile PDF for all 81 plates!
-      const pages = [];
-      const logoImg = await loadImage("assets/bluefocus_logo.png");
+      const PW = 595.28, PH = 841.89; // A4 Portrait in PDF points
       const dtStr = new Date().toLocaleString("zh-CN");
+      const logoImgPromise = loadImage("assets/bluefocus_logo.png");
+
+      // Step 1: Parallel fetch raw JPEG bytes for all plates (12 concurrent workers — zero re-decode!)
+      const urls = allPlates.map(p => p.img);
+      await prefetchAllJpegs(urls, 12, (done, total) => {
+        const pct = Math.round(4 + (done / total) * 44);
+        barEl.style.width = pct + "%";
+        msgEl.textContent = "Fetching " + done + " / " + total + " ... 极速读取原图（" + pct + "%）";
+      });
+      const logoImg = await logoImgPromise;
 
       const markedPlates = [];
       let okCnt = 0, noCnt = 0, noteCnt = 0;
       for (const pl of allPlates) {
+        if (pl.referenceOnly) continue;
         const st = getItemState(pl.id);
         if (st.status === "approved") okCnt++;
         if (st.status === "rejected") noCnt++;
@@ -460,8 +591,28 @@
         if (st.status || (st.note || "").trim()) markedPlates.push(pl);
       }
 
-      // Page 1: Executive Feedback Summary Cover
+      const pageSpecs = [];
+      const sharedImgs = {};
+
+      // Reusable tiny header strip (drawn ONCE for all 53 detail pages!)
       {
+        const hcv = document.createElement("canvas");
+        hcv.width = 1120; hcv.height = 66;
+        const hctx = hcv.getContext("2d");
+        hctx.fillStyle = "#FFFFFF"; hctx.fillRect(0, 0, 1120, 66);
+        hctx.fillStyle = "#E6E1D6"; hctx.fillRect(0, 64, 1120, 2);
+        hctx.fillStyle = "#1E8C8D"; hctx.font = "700 18px Georgia, PingFang SC, serif";
+        hctx.fillText("COMPLETE VISUAL ASSET REVIEW · 全册资产审阅详情", 48, 41);
+        if (logoImg) {
+          const lh = 24, lw = logoImg.width * (lh / logoImg.height);
+          hctx.drawImage(logoImg, 1120 - 48 - lw, 21, lw, lh);
+        }
+        sharedImgs["HDR"] = await canvasToJpegBytes(hcv, 0.88);
+      }
+
+      // Page 1: Executive Feedback Summary Cover (1 single canvas)
+      {
+        const CW = 1120, CH = 1584;
         const cv = document.createElement("canvas");
         cv.width = CW; cv.height = CH;
         const ctx = cv.getContext("2d");
@@ -508,7 +659,7 @@
         let ly = 626;
         if (markedPlates.length === 0) {
           ctx.fillStyle = "#7D838E"; ctx.font = "400 19px PingFang SC, sans-serif";
-          ctx.fillText("本次审阅未单独标注勾叉或文字备注，以下附全册 105 张完整图鉴。", 50, ly);
+          ctx.fillText("本次审阅未单独标注认可/调整或文字备注，以下附全册 " + allPlates.length + " 张完整图鉴。", 50, ly);
         } else {
           const maxList = Math.min(markedPlates.length, 20);
           for (let i = 0; i < maxList; i++) {
@@ -534,94 +685,141 @@
         ctx.fillStyle = "#8C929C"; ctx.font = "400 15px Helvetica Neue, sans-serif";
         ctx.fillText("THE VENETIAN MACAO · 20TH ANNIVERSARY ASSET REVIEW", 50, CH - 34);
         ctx.fillText("01", CW - 76, CH - 34);
-        pages.push(await canvasToJpegBytes(cv, 0.85));
+        const coverJpg = await canvasToJpegBytes(cv, 0.86);
+        pageSpecs.push({
+          images: { Im0: coverJpg },
+          commands: "q\n" + PW + " 0 0 " + PH + " 0 0 cm\n/Im0 Do\nQ\n"
+        });
       }
 
-      // Detail Pages (ALL 81 plates, 2 per A4 page = 41 detail pages)
+      // Reusable tiny strip canvases (only 1000x104 and 1000x120 — 15x fewer pixels than full-page canvas!)
+      const titleCv = document.createElement("canvas");
+      titleCv.width = 980; titleCv.height = 104;
+      const tCtx = titleCv.getContext("2d");
+
+      const noteCv = document.createElement("canvas");
+      noteCv.width = 980; noteCv.height = 118;
+      const nCtx = noteCv.getContext("2d");
+
+      const footCv = document.createElement("canvas");
+      footCv.width = 1040; footCv.height = 32;
+      const fCtx = footCv.getContext("2d");
+
+      // Step 2: Compose detail pages (2 plates per A4 page, direct raw JPEG passthrough for every photo!)
       const perPage = 2;
       const totalDetailPages = Math.ceil(allPlates.length / perPage);
+      const cardX = 28, cardW = PW - 56; // 539.28 pt wide
+      const innerX = 40, innerW = PW - 80; // 515.28 pt wide
+
       for (let p = 0; p < totalDetailPages; p++) {
-        const pct = Math.round(5 + ((p + 1) / totalDetailPages) * 88);
-        barEl.style.width = pct + "%";
-        msgEl.textContent = "Rendering " + (p + 1) + " / " + totalDetailPages + " ... 正在渲染全部 105 张资产（" + pct + "%）";
+        if (p % 4 === 0 || p === totalDetailPages - 1) {
+          const pct = Math.round(48 + ((p + 1) / totalDetailPages) * 46);
+          barEl.style.width = pct + "%";
+          msgEl.textContent = "Assembling " + (p + 1) + " / " + totalDetailPages + " ... 正在封装高画质页面（" + pct + "%）";
+          await new Promise(r => setTimeout(r, 0)); // keep UI responsive
+        }
 
         const chunk = allPlates.slice(p * perPage, (p + 1) * perPage);
-        const cv = document.createElement("canvas");
-        cv.width = CW; cv.height = CH;
-        const ctx = cv.getContext("2d");
+        const pageImgs = {};
+        const cmds = [];
 
-        ctx.fillStyle = "#FAF9F6"; ctx.fillRect(0, 0, CW, CH);
-        ctx.fillStyle = "#FFFFFF"; ctx.fillRect(0, 0, CW, 66);
-        ctx.fillStyle = "#E6E1D6"; ctx.fillRect(0, 66, CW, 2);
-        ctx.fillStyle = "#1E8C8D"; ctx.font = "700 18px Georgia, serif";
-        ctx.fillText("COMPLETE VISUAL ASSET REVIEW · 全册资产审阅详情", 50, 41);
-        if (logoImg) {
-          const lh = 25, lw = logoImg.width * (lh / logoImg.height);
-          ctx.drawImage(logoImg, CW - 50 - lw, 20, lw, lh);
-        }
+        // Warm ivory page background
+        cmds.push("0.980 0.976 0.965 rg 0 0 " + PW + " " + PH + " re f");
+        // Shared top header strip (height 35pt at top of page)
+        cmds.push("q " + PW + " 0 0 35.1 0 " + (PH - 35.1).toFixed(2) + " cm /Hdr Do Q");
 
         for (let j = 0; j < chunk.length; j++) {
           const pl = chunk[j];
           const st = getItemState(pl.id);
-          const topY = 92 + j * 714;
+          // Card slot in PDF bottom-up coords: card 0 near top, card 1 lower half
+          const cardH = 368;
+          const cardTopFromTop = 48 + j * 380;
+          const cardY = PH - cardTopFromTop - cardH; // PDF y of card bottom
 
-          ctx.fillStyle = "#FFFFFF"; ctx.fillRect(50, topY, CW - 100, 688);
-          ctx.strokeStyle = st.status === "approved" ? "#16794F" : (st.status === "rejected" ? "#B9382C" : "#E6E1D6");
-          ctx.lineWidth = st.status ? 3 : 1.5;
-          ctx.strokeRect(50, topY, CW - 100, 688);
+          // Card white fill + crisp vector status border
+          const strokeRgb = (!pl.referenceOnly && st.status === "approved")
+            ? "0.086 0.475 0.310"
+            : ((!pl.referenceOnly && st.status === "rejected") ? "0.725 0.220 0.173" : "0.902 0.882 0.839");
+          const strokeW = (!pl.referenceOnly && st.status) ? "1.8" : "0.8";
+          cmds.push("1 1 1 rg " + strokeRgb + " RG " + strokeW + " w " + cardX + " " + cardY.toFixed(2) + " " + cardW.toFixed(2) + " " + cardH + " re B");
 
-          ctx.fillStyle = "#1E8C8D"; ctx.font = "700 16px Georgia, PingFang SC, sans-serif";
-          ctx.fillText("#" + String(pl.num).padStart(2,'0') + "  ·  " + (pl.eyebrow || ("PART " + pl.part)) + "  ·  " + (pl.groupCn || pl.groupEn), 74, topY + 34);
-
-          ctx.fillStyle = "#181A1E"; ctx.font = "700 22px Helvetica Neue, PingFang SC, sans-serif";
-          ctx.fillText(pl.capEn, 74, topY + 66);
-          ctx.fillStyle = "#6B717B"; ctx.font = "400 18px PingFang SC, sans-serif";
-          ctx.fillText(pl.capCn, 74, topY + 94);
+          // 1) Tiny Title + Status Badge Strip (top of card: height 54pt)
+          tCtx.fillStyle = "#FFFFFF"; tCtx.fillRect(0, 0, 980, 104);
+          tCtx.fillStyle = "#1E8C8D"; tCtx.font = "700 16px Georgia, PingFang SC, sans-serif";
+          tCtx.fillText("#" + String(pl.num).padStart(2,'0') + "  ·  " + (pl.eyebrow || ("ACT " + pl.part)) + "  ·  " + (pl.groupCn || pl.groupEn), 4, 24);
+          tCtx.fillStyle = "#181A1E"; tCtx.font = "700 22px Helvetica Neue, PingFang SC, sans-serif";
+          tCtx.fillText(pl.capEn.slice(0, 56), 4, 58);
+          tCtx.fillStyle = "#6B717B"; tCtx.font = "400 18px PingFang SC, sans-serif";
+          tCtx.fillText((pl.capCn || "").slice(0, 48), 4, 88);
 
           const badgeTxt = pl.referenceOnly ? "CAST CARD · 人物参考" : (st.status === "approved" ? "✓ APPROVED · 认可" : (st.status === "rejected" ? "✗ REVISE · 调整" : "PENDING · 未标"));
           const badgeBg  = pl.referenceOnly ? "#1E8C8D" : (st.status === "approved" ? "#16794F" : (st.status === "rejected" ? "#B9382C" : "#9A9EA6"));
-          ctx.fillStyle = badgeBg; ctx.fillRect(CW - 50 - 216, topY + 20, 194, 42);
-          ctx.fillStyle = "#FFFFFF"; ctx.font = "700 18px PingFang SC, Helvetica Neue, sans-serif";
-          ctx.fillText(badgeTxt, CW - 50 - 202, topY + 47);
+          tCtx.fillStyle = badgeBg; tCtx.fillRect(980 - 208, 10, 204, 42);
+          tCtx.fillStyle = "#FFFFFF"; tCtx.font = "700 17px PingFang SC, Helvetica Neue, sans-serif";
+          tCtx.fillText(badgeTxt, 980 - 196, 37);
 
-          const imgX = 74, imgY = topY + 112, imgW = CW - 148, imgH = 408;
-          ctx.fillStyle = pl.bg || (pl.contain ? "#7A787B" : "#EAE7E0");
-          ctx.fillRect(imgX, imgY, imgW, imgH);
-          const im = await loadImage(pl.img);
-          if (im) {
-            const s = pl.contain ? Math.min(imgW / im.width, imgH / im.height) : Math.max(imgW / im.width, imgH / im.height);
-            const dw = im.width * s, dh = im.height * s;
-            ctx.save(); ctx.beginPath(); ctx.rect(imgX, imgY, imgW, imgH); ctx.clip();
-            ctx.drawImage(im, imgX + (imgW - dw) / 2, imgY + (imgH - dh) / 2, dw, dh);
-            ctx.restore();
+          const tKey = "T" + j;
+          pageImgs[tKey] = await canvasToJpegBytes(titleCv, 0.86);
+          const titleY = cardY + cardH - 60;
+          cmds.push("q " + innerW.toFixed(2) + " 0 0 54.6 " + innerX + " " + titleY.toFixed(2) + " cm /" + tKey + " Do Q");
+
+          // 2) RAW JPEG PHOTO PASSTHROUGH (zero pixel redraw, exact native aspect ratio inside clean frame!)
+          const boxH = 228;
+          const boxY = titleY - 6 - boxH;
+          const bgHex = pl.bg || (pl.contain ? "#7A787B" : "#EAE7E0");
+          cmds.push(hexToPdfRgb(bgHex) + " rg " + innerX + " " + boxY.toFixed(2) + " " + innerW.toFixed(2) + " " + boxH + " re f");
+
+          const photo = jpegByteCache.get(pl.img);
+          if (photo) {
+            const pKey = "P" + j;
+            pageImgs[pKey] = photo;
+            // Fit inside innerW x boxH cleanly (contain so nothing is ever cropped off!)
+            const scale = Math.min(innerW / photo.w, boxH / photo.h);
+            const dw = photo.w * scale, dh = photo.h * scale;
+            const dx = innerX + (innerW - dw) / 2;
+            const dy = boxY + (boxH - dh) / 2;
+            cmds.push("q " + dw.toFixed(2) + " 0 0 " + dh.toFixed(2) + " " + dx.toFixed(2) + " " + dy.toFixed(2) + " cm /" + pKey + " Do Q");
           }
 
+          // 3) Tiny Remark / Reference Strip (bottom of card: height 62pt)
+          nCtx.fillStyle = "#FFFFFF"; nCtx.fillRect(0, 0, 980, 118);
           if (!pl.referenceOnly) {
-            const boxY = imgY + imgH + 16, boxH = 132;
             const hasNote = (st.note || "").trim().length > 0;
-            ctx.fillStyle = hasNote ? "#FFFDF5" : "#F7F6F2"; ctx.fillRect(74, boxY, imgW, boxH);
-            ctx.fillStyle = hasNote ? "#B68F48" : "#D6D1C6"; ctx.fillRect(74, boxY, 5, boxH);
-            ctx.fillStyle = hasNote ? "#8C6825" : "#8A909A"; ctx.font = "700 16px PingFang SC, Helvetica Neue, sans-serif";
-            ctx.fillText("CLIENT REMARKS · 审阅备注：", 94, boxY + 28);
-
-            ctx.fillStyle = hasNote ? "#181A1E" : "#9AA0AA"; ctx.font = "400 20px PingFang SC, Helvetica Neue, sans-serif";
-            const wrapped = wrapText(ctx, hasNote ? st.note.trim() : "（无文字备注 / No remarks）", imgW - 36).slice(0, 3);
-            wrapped.forEach((ln, li) => ctx.fillText(ln, 94, boxY + 60 + li * 28));
+            nCtx.fillStyle = hasNote ? "#FFFDF5" : "#F7F6F2"; nCtx.fillRect(0, 0, 980, 118);
+            nCtx.fillStyle = hasNote ? "#B68F48" : "#D6D1C6"; nCtx.fillRect(0, 0, 6, 118);
+            nCtx.fillStyle = hasNote ? "#8C6825" : "#8A909A"; nCtx.font = "700 16px PingFang SC, Helvetica Neue, sans-serif";
+            nCtx.fillText("CLIENT REMARKS · 审阅备注：", 20, 26);
+            nCtx.fillStyle = hasNote ? "#181A1E" : "#9AA0AA"; nCtx.font = "400 20px PingFang SC, Helvetica Neue, sans-serif";
+            const wrapped = wrapText(nCtx, hasNote ? st.note.trim() : "（无文字备注 / No remarks）", 936).slice(0, 3);
+            wrapped.forEach((ln, li) => nCtx.fillText(ln, 20, 56 + li * 26));
           } else {
-            ctx.fillStyle = "#7D838E"; ctx.font = "400 18px PingFang SC, Helvetica Neue, sans-serif";
-            ctx.fillText("Cast facial & body proportion reference plate · 人物五官与体型基准参考图", 74, imgY + imgH + 54);
+            nCtx.fillStyle = "#7D838E"; nCtx.font = "400 18px PingFang SC, Helvetica Neue, sans-serif";
+            nCtx.fillText("Cast reference plate · 人物参考卡（不计入勾选项）", 6, 48);
           }
+          const nKey = "N" + j;
+          pageImgs[nKey] = await canvasToJpegBytes(noteCv, 0.84);
+          const noteY = cardY + 10;
+          cmds.push("q " + innerW.toFixed(2) + " 0 0 62 " + innerX + " " + noteY.toFixed(2) + " cm /" + nKey + " Do Q");
         }
 
-        ctx.fillStyle = "#8C929C"; ctx.font = "400 15px Helvetica Neue, sans-serif";
-        ctx.fillText("THE VENETIAN MACAO · 20TH REVIEW (" + (state.reviewer || "Client") + ")", 50, CH - 30);
-        ctx.fillText(String(p + 2).padStart(2, "0"), CW - 76, CH - 30);
-        pages.push(await canvasToJpegBytes(cv, 0.80));
+        // Tiny footer strip
+        fCtx.fillStyle = "#FAF9F6"; fCtx.fillRect(0, 0, 1040, 32);
+        fCtx.fillStyle = "#8C929C"; fCtx.font = "400 15px Helvetica Neue, PingFang SC, sans-serif";
+        fCtx.fillText("THE VENETIAN MACAO · 20TH REVIEW (" + (state.reviewer || "Client") + ")", 4, 22);
+        fCtx.fillText(String(p + 2).padStart(2, "0") + " / " + String(totalDetailPages + 1).padStart(2, "0"), 960, 22);
+        pageImgs["Ftr"] = await canvasToJpegBytes(footCv, 0.82);
+        cmds.push("q " + cardW.toFixed(2) + " 0 0 16.5 " + cardX + " 12 cm /Ftr Do Q");
+
+        pageSpecs.push({
+          sharedKeys: { Hdr: "HDR" },
+          images: pageImgs,
+          commands: cmds.join("\n")
+        });
       }
 
       barEl.style.width = "98%";
-      msgEl.textContent = "Packaging complete PDF... 正在打包完整 PDF...";
-      const pdfBlob = buildPdfFromJpegPages(pages, 595.28, 841.89);
+      msgEl.textContent = "Packaging complete PDF... 正在打包 PDF...";
+      const pdfBlob = buildCompositePdf(pageSpecs, sharedImgs, PW, PH);
       const ts = new Date().toISOString().slice(0, 10);
       const safeName = (state.reviewer || "Client").replace(/[^\w\u4e00-\u9fa5-]/g, "");
       const fname = "Venetian20th_ByAct_Review_" + safeName + "_" + ts + ".pdf";
@@ -632,14 +830,15 @@
       document.body.appendChild(a); a.click();
       setTimeout(() => { document.body.removeChild(a); }, 800);
 
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
       barEl.style.width = "100%";
-      msgEl.textContent = "✓ Ready · 已导出 " + fname + " (" + (pdfBlob.size / (1024 * 1024)).toFixed(1) + " MB)";
+      msgEl.textContent = "✓ Ready in " + elapsed + "s · 已导出 " + fname + " (" + (pdfBlob.size / (1024 * 1024)).toFixed(1) + " MB)";
       doneBtn.style.display = "block";
       if (/MicroMessenger/i.test(navigator.userAgent)) {
         wxEl.style.display = "block";
         window.open(url, "_blank");
       }
-      showToast("完整 PDF 反馈报告已生成 ✓");
+      showToast("极速导出完成（" + elapsed + "秒）✓");
     } catch (err) {
       msgEl.textContent = "Export error: " + String(err);
       doneBtn.style.display = "block";
